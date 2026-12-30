@@ -8,7 +8,7 @@
 # redeploys and image updates.
 services:
   arrmada:
-    image: ${ARRMADA_IMAGE:-ghcr.io/georgievnikolay/arrmada:latest}
+    image: ${ARRMADA_IMAGE:-ghcr.io/OWNER/arrmada:latest}
     container_name: arrmada
     restart: unless-stopped
     ports:
