@@ -312,3 +312,107 @@ export async function markWatched(serviceId: string, itemId: string): Promise<vo
 export async function markUnwatched(serviceId: string, itemId: string): Promise<void> {
   await asUser(serviceId, (userId) => svc(serviceId, `/UserPlayedItems/${itemId}`, { method: "DELETE", query: { userId }, text: true }));
 }
+
+// ---------------------------------------------------------------- Matching & watch statistics
+
+/** Plex-style external ids ("imdb://tt1", "tmdb://2", "tvdb://3") → Jellyfin ProviderIds pairs ("Imdb", "tt1"). */
+function providerPairs(guids: string[]): Array<[string, string]> {
+  const names: Record<string, string> = { imdb: "Imdb", tmdb: "Tmdb", tvdb: "Tvdb" };
+  return guids.flatMap((g) => {
+    const m = /^(imdb|tmdb|tvdb):\/\/(.+)$/i.exec(g.trim());
+    return m ? [[names[m[1].toLowerCase()], m[2]] as [string, string]] : [];
+  });
+}
+
+function matchesProviders(item: JellyfinItem, pairs: Array<[string, string]>): boolean {
+  const ids = Object.fromEntries(Object.entries(item.ProviderIds ?? {}).map(([k, v]) => [k.toLowerCase(), String(v).toLowerCase()]));
+  return pairs.some(([k, v]) => ids[k.toLowerCase()] === v.toLowerCase());
+}
+
+/**
+ * Finds the library movie/series with any of the given external ids. Jellyfin's /Items has no filter by provider
+ * id, so (like Plex) we search by title and confirm through the item's ProviderIds. When the title differs (a
+ * localized or renamed entry), the movies/series from the year before to the year after are checked the same way
+ * (release years differ between databases). Only a matching provider id makes a hit.
+ */
+export async function findByGuids(serviceId: string, guids: string[], title: string, year?: string | number, type: "movie" | "show" = "movie"): Promise<JellyfinItem | undefined> {
+  const pairs = providerPairs(guids);
+  if (pairs.length === 0) return undefined;
+  const base = { Recursive: true, IncludeItemTypes: type === "show" ? "Series" : "Movie", Fields: "ProviderIds", EnableImages: false, EnableUserData: false };
+  if (title) {
+    const byTitle = await items(serviceId, { ...base, searchTerm: title, Limit: 20 });
+    const hit = byTitle.Items.find((i) => matchesProviders(i, pairs));
+    if (hit) return hit;
+  }
+  if (!year || !/^\d{4}$/.test(String(year))) return undefined;
+  const y = Number(year);
+  const PAGE = 500;
+  const MAX_PAGES = 10; // 5 000 titles over three years is far beyond any home library
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const res = await items(serviceId, { ...base, Years: [y - 1, y, y + 1].join(","), SortBy: "SortName", StartIndex: page * PAGE, Limit: PAGE, EnableTotalRecordCount: true });
+    const hit = res.Items.find((i) => matchesProviders(i, pairs));
+    if (hit) return hit;
+    if (res.Items.length < PAGE || (page + 1) * PAGE >= res.TotalRecordCount) break;
+  }
+  return undefined;
+}
+
+export interface JellyfinWatchStats {
+  /** Sum of every user's play count (for a series: over all its episodes). */
+  plays: number;
+  /** Names of users who played it (or any of its episodes) at least once. */
+  viewers: string[];
+  lastPlayed?: string;
+  /** Resume point of the acting user (see userId), 0–1. */
+  inProgress: number;
+}
+
+/** Runs `fn` over `list` with at most `limit` calls in flight; results keep the input order. */
+async function settleLimited<T, R>(list: T[], limit: number, fn: (x: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
+  const out: PromiseSettledResult<R>[] = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const i = next++;
+      try {
+        out[i] = { status: "fulfilled", value: await fn(list[i]) };
+      } catch (reason) {
+        out[i] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
+  return out;
+}
+
+/**
+ * Plays, viewers and last played from each user's own UserData (PlayCount / Played / LastPlayedDate), the data
+ * Jellyfin keeps without any plugin. These are Jellyfin's per-user counters, not a play history (core Jellyfin has
+ * none); an item marked played counts as at least one play.
+ *
+ * One request per enabled user, at most 4 at a time. For a series only played episodes are fetched. A user whose
+ * request fails is left out; the whole call fails only when every user's request failed.
+ */
+export async function getWatchStats(serviceId: string, item: JellyfinItem): Promise<JellyfinWatchStats> {
+  const users = (await getUsers(serviceId)).filter((u) => !u.Policy?.IsDisabled);
+  const acting = pickActingUser(users)?.Id;
+  const scope = item.Type === "Series" ? { ParentId: item.Id, Recursive: true, IncludeItemTypes: "Episode", IsPlayed: true } : { Ids: item.Id };
+  const results = await settleLimited(users, 4, async (u) => {
+    const res = await svc<JellyfinItemsResult>(serviceId, "/Items", {
+      query: { userId: u.Id, ...scope, EnableUserData: true, EnableImages: false, EnableTotalRecordCount: false },
+    });
+    const rows = res?.Items ?? [];
+    const plays = rows.reduce((n, r) => n + Math.max(r.UserData?.PlayCount ?? 0, r.UserData?.Played ? 1 : 0), 0);
+    const last = rows.map((r) => r.UserData?.LastPlayedDate).filter((d): d is string => !!d).sort().pop();
+    const inProgress = u.Id === acting && item.Type !== "Series" && rows[0] ? progressFraction(rows[0]) : 0;
+    return { name: u.Name, plays, last, inProgress };
+  });
+  const perUser = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (users.length > 0 && perUser.length === 0) throw (results[0] as PromiseRejectedResult).reason;
+  return {
+    plays: perUser.reduce((n, u) => n + u.plays, 0),
+    viewers: perUser.filter((u) => u.plays > 0).map((u) => u.name),
+    lastPlayed: perUser.map((u) => u.last).filter((d): d is string => !!d).sort().pop(),
+    inProgress: perUser.reduce((n, u) => Math.max(n, u.inProgress), 0),
+  };
+}
